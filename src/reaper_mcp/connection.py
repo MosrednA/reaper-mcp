@@ -20,6 +20,17 @@ def _connection_error(error: Exception | str) -> RuntimeError:
     )
 
 
+def _refresh_fx_functions() -> None:
+    """reapy collects the functions behind its FX class once, on import. When this server started
+    before REAPER that table is empty, and it stays empty after a reconnect."""
+    api = vars(reapy.reascript_api)
+    reapy.FX.functions = {
+        prefix: {name[len(prefix):]: function for name, function in api.items()
+                 if name.startswith(prefix)}
+        for prefix in ("TrackFX_", "TakeFX_")
+    }
+
+
 def ensure_connected() -> None:
     global _connected
     if _connected and _has_required_api():
@@ -38,6 +49,7 @@ def ensure_connected() -> None:
     if not _has_required_api():
         raise _connection_error("the distant API did not expose EnumProjects")
 
+    _refresh_fx_functions()
     _connected = True
     logger.info("Connected to REAPER")
 

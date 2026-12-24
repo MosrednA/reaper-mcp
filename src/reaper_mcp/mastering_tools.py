@@ -5,6 +5,7 @@ from reapy import reascript_api as RPR
 
 from reaper_mcp.connection import get_project
 from reaper_mcp.track_state import get_track_volume_db, set_track_volume_db
+from reaper_mcp.undo import LABEL_PREFIX, undo_block
 
 logger = logging.getLogger("reaper_mcp.mastering_tools")
 
@@ -186,9 +187,10 @@ def register_tools(mcp):
 
             gain_db = target_lufs - current_lufs
             project = get_project()
-            master = project.master_track
-            new_vol_db = get_track_volume_db(master) + gain_db
-            applied_volume_db = set_track_volume_db(master, new_vol_db)
+            with undo_block(LABEL_PREFIX + "normalize_project"):
+                master = project.master_track
+                new_vol_db = get_track_volume_db(master) + gain_db
+                applied_volume_db = set_track_volume_db(master, new_vol_db)
 
             return {
                 "success": True,

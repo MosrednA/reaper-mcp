@@ -20,7 +20,7 @@ def test_connect_reloads_api_and_requires_enum_projects(monkeypatch):
         reconnect_calls.append(True)
         api.EnumProjects = lambda *_: ["project"]
 
-    fake_reapy = SimpleNamespace(reascript_api=api, reconnect=reconnect)
+    fake_reapy = SimpleNamespace(reascript_api=api, reconnect=reconnect, FX=SimpleNamespace())
     monkeypatch.setattr(connection, "reapy", fake_reapy)
 
     connection.ensure_connected()
@@ -58,6 +58,7 @@ def test_project_lookup_reconnects_once_after_reaper_restart(monkeypatch):
         Project=project,
         reascript_api=api,
         reconnect=reconnect,
+        FX=SimpleNamespace(),
     )
     monkeypatch.setattr(connection, "reapy", fake_reapy)
     connection._connected = True
@@ -65,3 +66,15 @@ def test_project_lookup_reconnects_once_after_reaper_restart(monkeypatch):
     assert connection.get_project() == "current project"
     assert len(project_calls) == 2
     assert reconnect_calls == [True]
+
+
+def test_fx_functions_are_collected_again_when_reaper_starts_later(monkeypatch):
+    api = SimpleNamespace(EnumProjects=lambda *_: ["project"], TrackFX_GetFXName="track",
+                          TakeFX_GetFXName="take")
+    fake_reapy = SimpleNamespace(reascript_api=api, reconnect=lambda: None, FX=SimpleNamespace())
+    monkeypatch.setattr(connection, "reapy", fake_reapy)
+
+    connection.ensure_connected()
+
+    assert fake_reapy.FX.functions == {"TrackFX_": {"GetFXName": "track"},
+                                       "TakeFX_": {"GetFXName": "take"}}

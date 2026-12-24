@@ -1,6 +1,6 @@
 # REAPER MCP Server — MosrednA fork
 
-A Model Context Protocol (MCP) server that enables AI agents to control REAPER DAW — 63 tools covering project management, tracks, MIDI, FX, mixing, mastering, rendering, and audio analysis.
+A Model Context Protocol (MCP) server that enables AI agents to control REAPER DAW — 71 tools covering project management, tracks, MIDI, FX, automation, mixing, mastering, rendering, audio analysis and Lua scripts.
 
 This is [MosrednA/reaper-mcp](https://github.com/MosrednA/reaper-mcp), a fork of
 [bonfire-systems/reaper-mcp](https://github.com/bonfire-systems/reaper-mcp).
@@ -16,15 +16,21 @@ verification. It works with MCP clients that can launch a local **STDIO** server
 | [MCP 2 and reapy compatibility](https://github.com/MosrednA/reaper-mcp/commit/631df95) | MCP 2 server registration; corrected media, FX, project and mastering API usage, with regression tests. |
 | [FX and native rendering](https://github.com/MosrednA/reaper-mcp/commit/7aedd6a) | Normalized FX parameters, native audio sink settings, render validation and restoration of project settings. |
 | [Connection validation](https://github.com/MosrednA/reaper-mcp/commit/5554cc3) | Verify that the distant API really exposes the required functions; reconnect a stale session and report actionable errors. |
+| [Read and edit MIDI](#midi) | Existing notes can be read, changed and deleted; an edit is refused when someone changed the notes in the meantime. |
+| [Effect automation](#fx--instruments) | Envelopes for any effect parameter, converted to the unit REAPER stores (a JSFX envelope is in Hz or dB, not 0–1). |
+| [Audibility check](#audibility) | Finds tracks and items that have notes or audio but make no sound, measured in the same pass as the full mix. |
+| [Lua scripts](#lua-scripts) | `run_reascript` for everything the other tools cannot do, undone when it fails. |
+| [Undo](#undo) | One undo point per editing call; a failed call leaves nothing behind. |
 | [Offline media recovery](#render-limitations) | Bring project media online before rendering; regression check deliberately offlines samples before stems and the full mix. |
 | [Music workflow fixes](https://github.com/MosrednA/reaper-mcp/commit/fb9c641) | Correct Save As and separate Save Copy; real project/marker metadata; MIDI batches with relative timing and rollback; bounded FX queries and parameter batches; serialized tool calls; safer exports and structural preflight. |
 
-The latest workflow update adds five tools: `save_project_copy`, `create_midi_part`,
-`add_midi_notes`, `set_fx_parameters`, and `check_project` (58 → 63 tools).
-The current regression suite passes **50 tests**, plus a live disposable-project check of
-saving, MIDI, FX, stems and a synth/drum render. See [render limitations](#render-limitations)
-for the remaining uncertainty around earlier larger-session failures; these fixes do not guarantee
-that every part is audible in every export.
+The latest update adds eight tools (63 → 71): `get_midi_notes`, `edit_midi_notes` and
+`delete_midi_notes`; `set_fx_automation` and `get_fx_automation`; `check_audibility`;
+`run_reascript`; and `undo_last_edit`. Every editing call is now [one undo point](#undo), reads run
+in one batch (`get_track_info` on a track with hundreds of audio slices went from 64 s to 0.3 s),
+and the server may be started before REAPER: effect tools used to fail for the whole session then.
+See [render limitations](#render-limitations) for the remaining uncertainty around earlier
+larger-session failures.
 
 ## Requirements
 
@@ -201,7 +207,19 @@ pip install -e ".[dev]"
 pytest
 ```
 
-## Tools (63)
+Run it while REAPER is open: some tests replace functions that reapy only provides then.
+They do not change the open project.
+
+## Tools (71)
+
+### Undo
+`undo_last_edit`
+
+Every editing tool call is one undo point named `MCP: <tool>` in REAPER's own undo history, so the
+user can also press Ctrl+Z. A call that fails is undone at once. `undo_last_edit` only undoes a
+change made by this server: when the user changed something afterwards it does nothing and says
+what that change was. Rendering, saving, transport and opening projects are not edits. As anywhere
+in REAPER, track selection and the edit cursor are not part of an undo point.
 
 ### Project Management
 `create_project` `load_project` `save_project` `save_project_copy` `get_project_info` `set_tempo` `set_time_signature` `set_cursor_position` `play_project` `stop_transport`
@@ -219,7 +237,14 @@ the native [Main_SaveProjectEx contract](https://www.reaper.fm/sdk/reascript/rea
 `create_track` `delete_track` `rename_track` `list_tracks` `get_track_info` `set_track_color` `create_bus` `create_send` `remove_send` `list_sends`
 
 ### MIDI
-`create_midi_item` `create_midi_part` `add_midi_note` `add_midi_notes` `create_chord_progression` `create_drum_pattern`
+`create_midi_item` `create_midi_part` `add_midi_note` `add_midi_notes` `get_midi_notes` `edit_midi_notes` `delete_midi_notes` `create_chord_progression` `create_drum_pattern`
+
+`get_midi_notes(track_index, item_index, offset=0, limit=512)` returns each note with its `index`,
+times in seconds and in quarter notes from the start of the item, and a `revision`.
+`edit_midi_notes(..., revision, changes=[{"index": 4, "pitch": 62, "velocity": 90}])` changes only
+the given fields; `delete_midi_notes(..., revision, indices=[4, 5])` removes notes. Both refuse when
+the notes are no longer the ones that were read. Read again after an edit: the order, and with it the
+indices, may be different.
 
 `create_midi_part(track_index, start_position, length, notes)` creates a complete
 clip; `add_midi_notes(track_index, item_index, notes)` appends to one. Each note has
@@ -229,7 +254,14 @@ limited to 8192 notes, validated before insertion, counted afterward, and rolled
 back on insertion failure. Unknown chords/pattern symbols are rejected.
 
 ### FX & Instruments
-`add_fx` `remove_fx` `bypass_fx` `list_track_fx` `get_fx_parameters` `set_fx_parameter` `set_fx_parameters` `load_fx_preset` `add_master_fx` `list_master_fx` `set_master_fx_parameter`
+`add_fx` `remove_fx` `bypass_fx` `list_track_fx` `get_fx_parameters` `set_fx_parameter` `set_fx_parameters` `load_fx_preset` `add_master_fx` `list_master_fx` `set_master_fx_parameter` `set_fx_automation` `get_fx_automation`
+
+`set_fx_automation(track_index, fx_index, param_index, points=[{"position": 8, "value": 0.1},
+{"position": 16, "value": 0.9, "shape": "slow_start_end"}])` draws automation for one parameter.
+Positions are project seconds and values are normalized (0–1), as in `set_fx_parameters`; the answer
+says what each value means in the plugin (`5530.0`, `-6.0 dB`). Points between the first and last
+position are replaced. The curve before them stays; after them the last value holds, or later
+automation continues unchanged. `get_fx_automation` reads the points back.
 
 `get_fx_parameters` now accepts `offset=0`, `limit=128` (maximum 256),
 `name_filter=""` and `include_midi_cc=False`. `next_offset` is the next raw plugin
@@ -271,9 +303,40 @@ External scripts and separate MCP server processes are outside that lock.
 
 `check_project` is a read-only preflight for missing media, empty MIDI clips,
 muted/soloed tracks/items, and inactive/missing local instruments. Warnings can be
-intentional (for example MIDI routed to another track). It explicitly returns
+intentional (for example MIDI routed to another track). It renders nothing and explicitly returns
 `audibility_verified: false`; structural checks and a non-clipping export do not
 prove every part is audible.
+
+### Audibility
+`check_audibility`
+
+Renders the project (or `start`–`end`) once to temporary files, which are deleted afterwards: the
+full mix and, in the same pass, every track that has unmuted notes or audio there. Each item is then
+measured where it should sound. Warnings are `silent`, `partly_silent` (with the silent items) and
+`lost_after_track` (the track sounds, but its folder or bus does not, or it goes nowhere). Not
+warnings: `muted`, `audible_through` (the notes play on another track) and `external_midi` (a
+hardware synth, which an offline render cannot play). It refuses while a track is soloed.
+
+It proves that a track gives a signal above `threshold_db` (-60 dBFS peak) after its fader. It does
+not judge whether the part is loud enough, masked, or silent only for a few notes inside an item.
+REAPER is busy during the render: a three-minute song with 41 playing tracks took 87 seconds.
+
+### Lua scripts
+`run_reascript`
+
+`run_reascript(code, description, timeout_seconds=20)` runs Lua in the open project and returns what
+the script returns or prints. The run is one undo point named after `description`; an error or a
+timeout undoes it. Dialogs and `defer`/`atexit` are refused, because they would block the server or
+outlive the undo point.
+
+**The script can do anything REAPER can, including reading and writing files, and undo only covers
+the project.** The tool is marked destructive, but it is the MCP client that asks for approval. Make
+sure yours asks for this tool every time. In Claude Code, also with an automatic permission mode,
+add an ask rule to `.claude/settings.local.json` in the project:
+
+```json
+{"permissions": {"ask": ["mcp__reaper__run_reascript"]}}
+```
 
 ### Render limitations
 
@@ -299,7 +362,8 @@ plugin-specific initialization problems are not repaired by bringing media onlin
 
 `python scripts/smoke_live.py --output /path/to/test-output --sample /path/to/kick.wav`
 opens a disposable REAPER tab, tests MIDI at a nonzero timeline position, Save As,
-copy, marker names, parameter batches, stems followed by a full render, and measures
+copy, marker names, parameter batches, note editing, effect automation, scripts, undo, the
+audibility check and stems followed by a full render, and measures
 separate synth/drum windows. Media is deliberately set offline before the stems
 and again before the full mix to regress silent exports. It restores the original project tab in `finally`.
 Run only when REAPER is available and no other actor is editing it. Artifacts and

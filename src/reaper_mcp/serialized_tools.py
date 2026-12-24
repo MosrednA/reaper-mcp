@@ -4,6 +4,8 @@ from functools import wraps
 from threading import RLock
 from typing import ParamSpec, TypeVar
 
+from reaper_mcp.undo import EDIT_TOOLS, batched, undoable
+
 P = ParamSpec("P")
 T = TypeVar("T")
 _lock = RLock()
@@ -21,7 +23,11 @@ class SerializedTools:
     def __init__(self, server):
         self.server = server
 
-    def tool(self):
+    def tool(self, **options):
         def register(function):
-            return self.server.tool()(serialized(function))
+            if function.__name__ in EDIT_TOOLS:
+                function = undoable(function)
+            elif function.__name__.startswith(("get_", "list_")):
+                function = batched(function)
+            return self.server.tool(**options)(serialized(function))
         return register

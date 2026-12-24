@@ -25,7 +25,8 @@ def register_tools(mcp):
     def check_project() -> dict:
         """Inspect missing media, empty MIDI, inactive instruments and mute/solo states.
 
-        Warnings may be intentional. This is not a listening or audibility test.
+        Warnings may be intentional. This does not render anything: use check_audibility to find
+        tracks that make no sound.
         """
         try:
             project = get_project()

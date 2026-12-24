@@ -1,5 +1,6 @@
 import logging
 import math
+from dataclasses import dataclass, replace
 
 import reapy
 from pydantic import BaseModel, ConfigDict, Field
@@ -17,6 +18,127 @@ class MidiNote(BaseModel):
     length: float = Field(gt=0, allow_inf_nan=False)
     velocity: int = Field(default=100, ge=1, le=127, strict=True)
     channel: int = Field(default=0, ge=0, le=15, strict=True)
+
+
+class MidiNoteChange(BaseModel):
+    """New values for one existing note; whatever is left out stays as it is."""
+    model_config = ConfigDict(extra="forbid")
+    index: int = Field(ge=0, strict=True)
+    pitch: int | None = Field(default=None, ge=0, le=127, strict=True)
+    start: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    length: float | None = Field(default=None, gt=0, allow_inf_nan=False)
+    velocity: int | None = Field(default=None, ge=1, le=127, strict=True)
+    channel: int | None = Field(default=None, ge=0, le=15, strict=True)
+    muted: bool | None = None
+
+
+@dataclass(frozen=True)
+class _StoredNote:
+    """A note as REAPER keeps it: times in the item's own ticks (PPQ)."""
+    selected: bool
+    muted: bool
+    start: float
+    end: float
+    channel: int
+    pitch: int
+    velocity: int
+
+
+def _midi_item(track_index: int, item_index: int):
+    if track_index < 0 or item_index < 0:
+        raise ValueError("Track/item indices must be nonnegative")
+    item = get_project().tracks[track_index].items[item_index]
+    if not item.active_take.is_midi:
+        raise ValueError("Item is not a MIDI item")
+    return item
+
+
+def _note_count(take: str) -> int:
+    return RPR.MIDI_CountEvts(take, 0, 0, 0)[2]
+
+
+def _revision(take: str) -> str:
+    """REAPER's hash of the notes: it differs as soon as anyone changes one."""
+    result = RPR.MIDI_GetHash(take, True, "", 256)
+    if not result[0]:
+        raise RuntimeError("REAPER did not return the state of the notes")
+    return result[3]
+
+
+def _require_revision(take: str, revision: str) -> None:
+    if _revision(take) != revision:
+        raise ValueError("The notes changed since they were read; call get_midi_notes again")
+
+
+def _read_note(take: str, index: int) -> _StoredNote:
+    ok, _, _, selected, muted, start, end, channel, pitch, velocity = RPR.MIDI_GetNote(
+        take, index, 0, 0, 0, 0, 0, 0, 0)
+    if not ok:
+        raise ValueError(f"There is no note {index}")
+    return _StoredNote(bool(selected), bool(muted), start, end, channel, pitch, velocity)
+
+
+def _described(take: str, item_start: float, index: int, note: _StoredNote) -> dict:
+    start, end = (RPR.MIDI_GetProjTimeFromPPQPos(take, ppq) for ppq in (note.start, note.end))
+    first, begin, stop = (RPR.TimeMap2_timeToQN(0, time) for time in (item_start, start, end))
+    return {"index": index, "pitch": note.pitch, "start": round(start - item_start, 6),
+            "length": round(end - start, 6), "start_beats": round(begin - first, 4),
+            "length_beats": round(stop - begin, 4), "velocity": note.velocity,
+            "channel": note.channel, "muted": note.muted}
+
+
+def _changed(take: str, item, note: _StoredNote, change: MidiNoteChange) -> _StoredNote:
+    given = {key: value for key in ("pitch", "velocity", "channel", "muted")
+             if (value := getattr(change, key)) is not None}
+    if change.start is not None or change.length is not None:
+        start, end = (RPR.MIDI_GetProjTimeFromPPQPos(take, ppq) - item.position
+                      for ppq in (note.start, note.end))
+        length = end - start if change.length is None else change.length
+        start = start if change.start is None else change.start
+        if start + length > item.length + 1e-6:
+            raise ValueError(f"Note {change.index} would not fit inside the MIDI item")
+        given["start"], given["end"] = (
+            RPR.MIDI_GetPPQPosFromProjTime(take, item.position + time)
+            for time in (start, start + length))
+    if not given:
+        raise ValueError(f"Nothing to change for note {change.index}")
+    return replace(note, **given)
+
+
+def _edit_notes(item, revision: str, changes: list[MidiNoteChange]) -> int:
+    changes = [MidiNoteChange.model_validate(change) for change in changes]
+    if not 1 <= len(changes) <= 8192:
+        raise ValueError("Provide 1 to 8192 changes")
+    if len({change.index for change in changes}) != len(changes):
+        raise ValueError("Duplicate note indices")
+    take = item.active_take.id
+    with reapy.inside_reaper():
+        _require_revision(take, revision)
+        edited = {c.index: _changed(take, item, _read_note(take, c.index), c) for c in changes}
+        for index, note in edited.items():  # unsorted, so the indices stay valid until the end
+            if not RPR.MIDI_SetNote(take, index, note.selected, note.muted, note.start, note.end,
+                                    note.channel, note.pitch, note.velocity, True)[0]:
+                raise RuntimeError(f"REAPER rejected the change of note {index}")
+        RPR.MIDI_Sort(take)
+        RPR.UpdateItemInProject(item.id)
+    return len(edited)
+
+
+def _delete_notes(item, revision: str, indices: list[int]) -> int:
+    if not 1 <= len(indices) <= 8192 or len(set(indices)) != len(indices):
+        raise ValueError("Provide 1 to 8192 different note indices")
+    take = item.active_take.id
+    with reapy.inside_reaper():
+        _require_revision(take, revision)
+        before = _note_count(take)
+        if min(indices) < 0 or max(indices) >= before:
+            raise ValueError(f"Note indices must be between 0 and {before - 1}")
+        for index in sorted(indices, reverse=True):
+            RPR.MIDI_DeleteNote(take, index)
+        if before - _note_count(take) != len(indices):
+            raise RuntimeError("REAPER did not delete every note")
+        RPR.UpdateItemInProject(item.id)
+    return len(indices)
 
 
 def _insert_notes(item, notes: list[MidiNote]) -> int:
@@ -196,6 +318,61 @@ def register_tools(mcp):
             return {"success": True, "notes_added": _insert_notes(item, notes)}
         except Exception as e:
             logger.exception("REAPER operation failed")
+            return {"success": False, "error": str(e)}
+
+    @mcp.tool()
+    def get_midi_notes(
+        track_index: int, item_index: int, offset: int = 0, limit: int = 512
+    ) -> dict:
+        """Read the notes of a MIDI item in time order, 1–1024 at a time.
+
+        start/length are seconds relative to the item; start_beats/length_beats are the same in
+        quarter notes. Pass `revision` and a note's `index` to edit_midi_notes or delete_midi_notes.
+        """
+        try:
+            if offset < 0 or not 1 <= limit <= 1024:
+                raise ValueError("Nonnegative offset and limit 1–1024 required")
+            with reapy.inside_reaper():
+                item = _midi_item(track_index, item_index)
+                take, position = item.active_take.id, item.position
+                total = _note_count(take)
+                end = min(offset + limit, total)
+                notes = [_described(take, position, index, _read_note(take, index))
+                         for index in range(offset, end)]
+                return {"success": True, "revision": _revision(take), "item_position": position,
+                        "item_length": item.length, "notes": notes, "total_notes": total,
+                        "next_offset": end if end < total else None}
+        except Exception as e:
+            logger.exception("get_midi_notes failed")
+            return {"success": False, "error": str(e)}
+
+    @mcp.tool()
+    def edit_midi_notes(
+        track_index: int, item_index: int, revision: str, changes: list[MidiNoteChange]
+    ) -> dict:
+        """Change existing notes in place: pitch, start, length, velocity, channel or muted.
+
+        Give only what changes, with the note's index and the revision from get_midi_notes. When
+        the notes were changed in the meantime nothing happens. Indices are different afterwards:
+        read the notes again before a next edit.
+        """
+        try:
+            item = _midi_item(track_index, item_index)
+            return {"success": True, "notes_changed": _edit_notes(item, revision, changes)}
+        except Exception as e:
+            logger.exception("edit_midi_notes failed")
+            return {"success": False, "error": str(e)}
+
+    @mcp.tool()
+    def delete_midi_notes(
+        track_index: int, item_index: int, revision: str, indices: list[int]
+    ) -> dict:
+        """Delete notes by index, with the revision from get_midi_notes. Read them again after."""
+        try:
+            item = _midi_item(track_index, item_index)
+            return {"success": True, "notes_deleted": _delete_notes(item, revision, indices)}
+        except Exception as e:
+            logger.exception("delete_midi_notes failed")
             return {"success": False, "error": str(e)}
 
     @mcp.tool()
